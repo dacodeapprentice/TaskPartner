@@ -10,6 +10,7 @@ import {
 import {
   buildMailtoHref,
   buildSmsHref,
+  formatReminderTriggerLabel,
   playReminderChime,
   requestBrowserNotificationPermission,
   showBrowserNotification,
@@ -38,7 +39,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
   const handleTestBrowserReminder = async () => {
     playReminderChime();
     const perm = await requestBrowserNotificationPermission();
-    const sent = showBrowserNotification(
+    const sent = await showBrowserNotification(
       "Daybook Reminder Test",
       "Your scheduled alerts, sound chime, and reminders are working."
     );
@@ -193,6 +194,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
                         <span className="text-slate-400">·</span>
                         <span className="text-slate-500 dark:text-slate-400">
                           {REMINDER_CHANNEL_LABELS[task.reminderChannel]}
+                          {task.time ? ` (Alerts ${formatReminderTriggerLabel(task, prefs.use24HourClock)})` : ""}
                         </span>
                       </div>
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100 mt-0.5 truncate">

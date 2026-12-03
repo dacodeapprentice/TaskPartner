@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, Mic, MicOff, Plus, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Loader2, Mic, MicOff, Plus, X } from "lucide-react";
 import {
   NavTab,
   PriorityLevel,
@@ -8,6 +8,7 @@ import {
   UserPreferences,
 } from "../types";
 import { PRIORITY_META, REMINDER_CHANNEL_LABELS } from "../utils/storage";
+import { requestBrowserNotificationPermission, speakText } from "../utils/reminders";
 
 interface VoiceTaskBarProps {
   selectedDate: string;
@@ -15,6 +16,7 @@ interface VoiceTaskBarProps {
   prefs: UserPreferences;
   inputRef?: React.RefObject<HTMLInputElement | null>;
   triggerVoiceSignal: number;
+  onVoiceSignalHandled?: () => void;
   onAddTask: (task: Omit<TaskItem, "id" | "createdAt">) => void;
   onCompleteTaskByQuery: (query: string) => boolean;
   onNavigate: (tab: NavTab) => void;
@@ -33,16 +35,44 @@ interface SpeechRecognitionInstance {
   stop: () => void;
 }
 
+function detectDevicePlatform(): string {
+  if (typeof navigator === "undefined") return "this device";
+  const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+  if (/Android/i.test(ua)) return "Android";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "Mac";
+  if (/Windows/i.test(ua)) return "Windows PC";
+  if (/Linux/i.test(ua)) return "Linux";
+  return "your device";
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Failed to read recorded audio."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
   selectedDate,
   prefs,
   inputRef,
   triggerVoiceSignal,
+  onVoiceSignalHandled,
   onAddTask,
   onFeedback,
 }) => {
   const [manualTitle, setManualTitle] = useState("");
   const [dictating, setDictating] = useState(false);
+  const [openingMic, setOpeningMic] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [micPopup, setMicPopup] = useState<{ message: string; tone: "info" | "error" } | null>(null);
   const [showDetails, setShowDetails] = useState(false);
 
@@ -53,7 +83,18 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
   const [manualOffset, setManualOffset] = useState<number>(prefs.defaultReminderOffsetMinutes);
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const isMountedRef = useRef(true);
   const isLarge = prefs.comfortMode === "large";
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setManualDate(selectedDate);
@@ -70,112 +111,286 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
     return () => window.clearTimeout(id);
   }, [micPopup]);
 
-  const speechSupported =
-    typeof window !== "undefined" &&
-    Boolean(
-      (window as unknown as Record<string, unknown>).SpeechRecognition ||
-        (window as unknown as Record<string, unknown>).webkitSpeechRecognition
-    );
-
-  const notifyMicAuthorization = async () => {
+  const stopActiveStreamsAndRecorders = () => {
     try {
-      if (navigator.permissions?.query) {
-        const status = await navigator.permissions.query({
-          name: "microphone" as PermissionName,
-        });
-        if (status.state === "denied") {
-          setMicPopup({
-            message:
-              "Microphone access is blocked. Please allow it in your browser's site authorizations.",
-            tone: "error",
-          });
-          return;
-        }
-        if (status.state === "prompt") {
-          setMicPopup({
-            message:
-              "Please allow microphone permission in your browser's authorizations prompt.",
-            tone: "info",
-          });
-        }
+      if (recognitionRef.current) {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+        recognitionRef.current = null;
       }
     } catch {
-      // Permissions API may not support 'microphone' query in some browsers
+      // ignore stop errors
+    }
+    try {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+    } catch {
+      // ignore stop errors
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
     }
   };
 
-  const startTypingDictation = () => {
-    if (!speechSupported) {
+  useEffect(() => {
+    return () => {
+      stopActiveStreamsAndRecorders();
+    };
+  }, []);
+
+  const getSpeechConstructor = () => {
+    if (typeof window === "undefined") return undefined;
+    return (
+      (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionInstance }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionInstance }).webkitSpeechRecognition
+    );
+  };
+
+  const resolveActiveMicLabel = async (stream: MediaStream, platform: string): Promise<string> => {
+    const trackLabel = stream.getAudioTracks()[0]?.label?.trim();
+    if (trackLabel) return trackLabel;
+    try {
+      if (navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const activeInput = devices.find((d) => d.kind === "audioinput" && d.label.trim());
+        if (activeInput?.label) return activeInput.label.trim();
+      }
+    } catch {
+      // ignore enumerateDevices errors
+    }
+    return `${platform} microphone`;
+  };
+
+  const transcribeRecordedBlob = async (blob: Blob, mimeType: string, existingPrefix: string) => {
+    if (!isMountedRef.current) return;
+    setTranscribing(true);
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const resp = await fetch("/api/transcribe-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audioBase64, mimeType }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as { text?: string; error?: string };
+      if (!isMountedRef.current) return;
+      if (!resp.ok) {
+        setMicPopup({
+          message: json.error || "Could not transcribe the recording.",
+          tone: "error",
+        });
+        return;
+      }
+      const spoken = (json.text || "").trim();
+      if (spoken) {
+        setManualTitle(`${existingPrefix}${spoken}`.trim());
+        inputRef?.current?.focus();
+      } else {
+        setMicPopup({
+          message: "No speech was detected in the recording. Try speaking closer to your mic.",
+          tone: "info",
+        });
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setMicPopup({
+          message: "Unable to transcribe audio right now. Please type your task.",
+          tone: "error",
+        });
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setTranscribing(false);
+      }
+    }
+  };
+
+  const startTypingDictation = async () => {
+    if (openingMic || transcribing) return;
+
+    // Stop if already dictating
+    if (dictating) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        mediaRecorderRef.current.stop();
+        setDictating(false);
+        return;
+      }
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+        setDictating(false);
+        return;
+      }
+    }
+
+    setMicPopup(null);
+    const platform = detectDevicePlatform();
+    const SpeechCtor = getSpeechConstructor();
+
+    // Open the device's microphone first so the browser/OS automatically asks permission & detects the device
+    if (!navigator.mediaDevices?.getUserMedia) {
       setMicPopup({
-        message: "Voice-to-text is not supported in this browser. Type your task directly.",
+        message: `Microphone recording is unavailable on ${platform} in this browser context.`,
         tone: "error",
       });
       return;
     }
 
-    if (dictating && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setDictating(false);
+    setOpeningMic(true);
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setOpeningMic(false);
+      const errName = err instanceof DOMException ? err.name : "";
+      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+        setMicPopup({
+          message: `Microphone permission was denied on ${platform}. Allow microphone access in your browser's site authorizations.`,
+          tone: "error",
+        });
+      } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+        setMicPopup({
+          message: `No microphone was detected on ${platform}. Connect a mic or type your task.`,
+          tone: "error",
+        });
+      } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+        setMicPopup({
+          message: `Your ${platform} microphone is in use by another app. Close it and try again.`,
+          tone: "error",
+        });
+      } else {
+        setMicPopup({
+          message: `Could not open the microphone on ${platform}. Please check your browser authorizations.`,
+          tone: "error",
+        });
+      }
       return;
     }
 
-    setMicPopup(null);
-    void notifyMicAuthorization();
+    if (!isMountedRef.current) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    const micLabel = await resolveActiveMicLabel(stream, platform);
+    setOpeningMic(false);
+
+    const existingPrefix = manualTitle.trim() ? `${manualTitle.trim()} ` : "";
+
+    // Path A: Native live speech-to-text when SpeechRecognition is available on this device/browser
+    if (SpeechCtor) {
+      // Release the probe stream before starting SpeechRecognition so mobile devices don't lock hardware
+      stream.getTracks().forEach((t) => t.stop());
+
+      try {
+        const recognition = new SpeechCtor();
+        recognition.lang = navigator.language || "en-US";
+        recognition.interimResults = true;
+        recognition.maxAlternatives = 1;
+
+        let latestTranscript = "";
+
+        recognition.onresult = (event) => {
+          const results = Array.from(event.results);
+          latestTranscript = results
+            .map((res) => res[0]?.transcript || "")
+            .join(" ")
+            .trim();
+          setManualTitle(`${existingPrefix}${latestTranscript}`.trim());
+        };
+
+        recognition.onerror = (event) => {
+          setDictating(false);
+          if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+            setMicPopup({
+              message: `Microphone permission is required on ${platform}. Allow it in your browser's authorizations.`,
+              tone: "error",
+            });
+          } else if (event.error !== "aborted") {
+            setMicPopup({
+              message: `Microphone (${micLabel}) stopped (${event.error}). Try again or type your task.`,
+              tone: "error",
+            });
+          }
+        };
+
+        recognition.onend = () => {
+          setDictating(false);
+          recognitionRef.current = null;
+          if (latestTranscript.trim()) {
+            inputRef?.current?.focus();
+          }
+        };
+
+        recognitionRef.current = recognition;
+        setDictating(true);
+        setMicPopup({
+          message: `Listening on ${micLabel} (${platform})...`,
+          tone: "info",
+        });
+        recognition.start();
+        return;
+      } catch {
+        setDictating(false);
+        setMicPopup({
+          message: `Could not start voice recognition on ${platform}. Check browser authorizations.`,
+          tone: "error",
+        });
+        return;
+      }
+    }
+
+    // Path B: Universal MediaRecorder + server transcription fallback for browsers without SpeechRecognition
+    if (typeof MediaRecorder === "undefined") {
+      stream.getTracks().forEach((t) => t.stop());
+      setMicPopup({
+        message: `Audio recording is not supported on ${platform}. Please type your task directly.`,
+        tone: "error",
+      });
+      return;
+    }
 
     try {
-      const Ctor =
-        (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionInstance }).SpeechRecognition ||
-        (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionInstance }).webkitSpeechRecognition;
+      const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"];
+      const chosenType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+      const recorder = chosenType
+        ? new MediaRecorder(stream, { mimeType: chosenType })
+        : new MediaRecorder(stream);
 
-      if (!Ctor) return;
-      const recognition = new Ctor();
-      recognition.lang = navigator.language || "en-US";
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
 
-      let latestTranscript = "";
-      const existingPrefix = manualTitle.trim() ? `${manualTitle.trim()} ` : "";
-
-      recognition.onresult = (event) => {
-        const results = Array.from(event.results);
-        latestTranscript = results
-          .map((res) => res[0]?.transcript || "")
-          .join(" ")
-          .trim();
-        setManualTitle(`${existingPrefix}${latestTranscript}`.trim());
-      };
-
-      recognition.onerror = (event) => {
-        setDictating(false);
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-          setMicPopup({
-            message:
-              "Microphone permission is required. Allow it in your browser's authorizations.",
-            tone: "error",
-          });
-        } else if (event.error !== "aborted") {
-          setMicPopup({
-            message: `Microphone could not listen (${event.error}). Check browser authorizations.`,
-            tone: "error",
-          });
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
         }
       };
 
-      recognition.onend = () => {
-        setDictating(false);
-        if (latestTranscript.trim()) {
-          inputRef?.current?.focus();
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        const mimeType = recorder.mimeType || chosenType || "audio/webm";
+        const recordedBlob = new Blob(audioChunksRef.current, { type: mimeType });
+        audioChunksRef.current = [];
+        if (isMountedRef.current && recordedBlob.size > 0) {
+          void transcribeRecordedBlob(recordedBlob, mimeType, existingPrefix);
         }
       };
 
-      recognitionRef.current = recognition;
       setDictating(true);
-      recognition.start();
+      setMicPopup({
+        message: `Recording on ${micLabel} (${platform}). Tap the mic again when finished.`,
+        tone: "info",
+      });
+      recorder.start();
     } catch {
+      stream.getTracks().forEach((t) => t.stop());
       setDictating(false);
       setMicPopup({
-        message:
-          "Provide microphone permission in your browser's authorizations to use voice-to-text.",
+        message: `Could not open recording on ${platform}. Please type your task directly.`,
         tone: "error",
       });
     }
@@ -183,7 +398,8 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
 
   useEffect(() => {
     if (triggerVoiceSignal > 0) {
-      startTypingDictation();
+      onVoiceSignalHandled?.();
+      void startTypingDictation();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [triggerVoiceSignal]);
@@ -192,6 +408,10 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
     e.preventDefault();
     const clean = manualTitle.trim();
     if (!clean) return;
+
+    if (manualChannel !== "none" && manualTime && "Notification" in window && Notification.permission === "default") {
+      void requestBrowserNotificationPermission();
+    }
 
     onAddTask({
       title: clean,
@@ -205,6 +425,9 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
     setManualTitle("");
     setManualTime("");
     onFeedback(`Added "${clean}"`);
+    if (prefs.voiceReadback) {
+      speakText(`Added ${clean}`);
+    }
   };
 
   return (
@@ -220,7 +443,9 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
             value={manualTitle}
             onChange={(e) => setManualTitle(e.target.value)}
             placeholder={
-              dictating
+              transcribing
+                ? "Turning your recording into text..."
+                : dictating
                 ? "Listening... speak to fill in your task"
                 : "Type a daily task or tap the mic to speak..."
             }
@@ -264,17 +489,26 @@ export const VoiceTaskBar: React.FC<VoiceTaskBarProps> = ({
 
             <button
               type="button"
-              onClick={startTypingDictation}
+              onClick={() => void startTypingDictation()}
+              disabled={openingMic || transcribing}
               aria-label={dictating ? "Stop voice to text" : "Turn voice to text in task bar"}
               aria-pressed={dictating}
-              title={dictating ? "Stop listening" : "Speak to type task"}
-              className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+              title={
+                transcribing
+                  ? "Transcribing recording..."
+                  : dictating
+                  ? "Stop listening"
+                  : "Speak to type task"
+              }
+              className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 disabled:opacity-60 ${
                 dictating
                   ? "bg-red-600 text-white hover:bg-red-700"
                   : "text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800"
               }`}
             >
-              {dictating ? (
+              {openingMic || transcribing ? (
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+              ) : dictating ? (
                 <MicOff className="w-4 h-4" aria-hidden="true" />
               ) : (
                 <Mic className="w-4 h-4" aria-hidden="true" />

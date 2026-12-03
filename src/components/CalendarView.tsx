@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { TaskItem, UserPreferences, WeatherData } from "../types";
 import {
@@ -33,6 +33,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const initialDate = new Date(`${selectedDate}T12:00:00`);
   const [viewYear, setViewYear] = useState(initialDate.getFullYear());
   const [viewMonth, setViewMonth] = useState(initialDate.getMonth());
+
+  useEffect(() => {
+    const dt = new Date(`${selectedDate}T12:00:00`);
+    if (!Number.isNaN(dt.getTime())) {
+      setViewYear(dt.getFullYear());
+      setViewMonth(dt.getMonth());
+    }
+  }, [selectedDate]);
 
   const todayStr = toLocalDateString();
 

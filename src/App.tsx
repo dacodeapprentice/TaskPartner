@@ -8,8 +8,10 @@ import {
   WeatherData,
 } from "./types";
 import {
+  formatTimeDisplay,
   loadPreferences,
   loadTasks,
+  PRIORITY_META,
   savePreferences,
   saveTasks,
   toLocalDateString,
@@ -17,8 +19,11 @@ import {
 import {
   buildMailtoHref,
   buildSmsHref,
+  computeReminderTriggerMs,
   playReminderChime,
+  registerNotificationServiceWorker,
   showBrowserNotification,
+  speakText,
 } from "./utils/reminders";
 import { WatchWeatherBar } from "./components/WatchWeatherBar";
 import { VoiceTaskBar } from "./components/VoiceTaskBar";
@@ -42,6 +47,12 @@ export default function App() {
   const [voiceSignal, setVoiceSignal] = useState(0);
 
   const taskInputRef = useRef<HTMLInputElement | null>(null);
+  const tasksRef = useRef<TaskItem[]>(tasks);
+  const prefsRef = useRef<UserPreferences>(prefs);
+
+  useEffect(() => {
+    void registerNotificationServiceWorker();
+  }, []);
 
   // Sync dark mode on <html>
   useEffect(() => {
@@ -54,10 +65,12 @@ export default function App() {
   }, [prefs.darkMode]);
 
   useEffect(() => {
+    tasksRef.current = tasks;
     saveTasks(tasks);
   }, [tasks]);
 
   useEffect(() => {
+    prefsRef.current = prefs;
     savePreferences(prefs);
   }, [prefs]);
 
@@ -167,58 +180,114 @@ export default function App() {
 
   const triggerTaskAlert = useCallback((task: TaskItem) => {
     playReminderChime();
-    showBrowserNotification("Daybook Reminder", task.title);
+    const priorityLabel = PRIORITY_META[task.priority].label;
+    const timeLabel = formatTimeDisplay(task.time, prefsRef.current.use24HourClock);
+    void showBrowserNotification(
+      `Daybook · ${priorityLabel} Reminder`,
+      `${task.title} (${timeLabel})`,
+      task.id
+    );
     setDueAlertTask(task);
   }, []);
 
-  // Scheduled reminder watcher (checks every 30s)
+  // Exact-time scheduled reminder engine (runs immediately, on exact timeout, every 30s, and on visibilitychange)
   useEffect(() => {
-    const checkDueTasks = () => {
-      const now = new Date();
-      const today = toLocalDateString(now);
-      const nowMins = now.getHours() * 60 + now.getMinutes();
+    let exactTimeoutId: number | undefined;
 
-      setTasks((prev) => {
-        let changed = false;
-        const next = prev.map((t) => {
-          if (
-            t.completed ||
-            t.reminderSent ||
-            t.reminderChannel === "none" ||
-            t.date !== today ||
-            !t.time
-          ) {
-            return t;
+    const scheduleNextExactTimeout = () => {
+      if (exactTimeoutId !== undefined) {
+        window.clearTimeout(exactTimeoutId);
+        exactTimeoutId = undefined;
+      }
+
+      const nowMs = Date.now();
+      let earliestUpcomingMs: number | null = null;
+
+      for (const t of tasksRef.current) {
+        if (t.completed || t.reminderSent || t.reminderChannel === "none" || !t.time) {
+          continue;
+        }
+        const triggerMs = computeReminderTriggerMs(t);
+        if (triggerMs !== null && triggerMs > nowMs) {
+          if (earliestUpcomingMs === null || triggerMs < earliestUpcomingMs) {
+            earliestUpcomingMs = triggerMs;
           }
-          const [hh, mm] = t.time.split(":").map(Number);
-          if (!Number.isFinite(hh) || !Number.isFinite(mm)) return t;
-          const triggerMins = hh * 60 + mm - (t.reminderOffsetMinutes || 0);
-          if (nowMins >= triggerMins && nowMins <= triggerMins + 2) {
-            changed = true;
-            playReminderChime();
-            showBrowserNotification("Daybook Reminder", t.title);
-            setDueAlertTask(t);
-            return { ...t, reminderSent: true };
-          }
-          return t;
-        });
-        return changed ? next : prev;
-      });
+        }
+      }
+
+      if (earliestUpcomingMs !== null) {
+        const delayMs = Math.max(0, Math.min(earliestUpcomingMs - nowMs, 2_147_483_647));
+        exactTimeoutId = window.setTimeout(checkDueTasks, delayMs);
+      }
     };
 
-    const id = window.setInterval(checkDueTasks, 30000);
-    return () => window.clearInterval(id);
-  }, []);
+    const checkDueTasks = () => {
+      const nowMs = Date.now();
+      const graceMs = 5 * 60_000;
+
+      const dueTasks = tasksRef.current.filter((t) => {
+        if (t.completed || t.reminderSent || t.reminderChannel === "none" || !t.time) {
+          return false;
+        }
+        const triggerMs = computeReminderTriggerMs(t);
+        return triggerMs !== null && nowMs >= triggerMs && nowMs <= triggerMs + graceMs;
+      });
+
+      if (dueTasks.length > 0) {
+        const dueIds = new Set(dueTasks.map((t) => t.id));
+        setTasks((prev) =>
+          prev.map((t) => (dueIds.has(t.id) ? { ...t, reminderSent: true } : t))
+        );
+        playReminderChime();
+        dueTasks.forEach((t) => {
+          const priorityLabel = PRIORITY_META[t.priority].label;
+          const timeLabel = formatTimeDisplay(t.time, prefsRef.current.use24HourClock);
+          void showBrowserNotification(
+            `Daybook · ${priorityLabel} Reminder`,
+            `${t.title} (${timeLabel})`,
+            t.id
+          );
+        });
+        setDueAlertTask(dueTasks[0]);
+        if (prefsRef.current.voiceReadback) {
+          speakText(`Reminder: ${dueTasks.map((t) => t.title).join(". ")}`);
+        }
+      }
+
+      scheduleNextExactTimeout();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        checkDueTasks();
+      }
+    };
+
+    checkDueTasks();
+    const intervalId = window.setInterval(checkDueTasks, 30000);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      if (exactTimeoutId !== undefined) {
+        window.clearTimeout(exactTimeoutId);
+      }
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [tasks]);
 
   // Power-user keyboard shortcuts (ignored while typing inside inputs)
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT")
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
       ) {
         return;
       }
@@ -421,6 +490,7 @@ export default function App() {
               prefs={prefs}
               inputRef={taskInputRef}
               triggerVoiceSignal={voiceSignal}
+              onVoiceSignalHandled={() => setVoiceSignal(0)}
               onAddTask={handleAddTask}
               onCompleteTaskByQuery={handleCompleteTaskByQuery}
               onNavigate={setActiveTab}

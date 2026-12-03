@@ -43,7 +43,14 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
   };
 
   const handleDownloadTxt = () => {
-    const relevantTasks = tasks.filter((t) => datesToRender.includes(t.date));
+    const relevantTasks = tasks
+      .filter((t) => datesToRender.includes(t.date))
+      .slice()
+      .sort((a, b) => {
+        const dateDiff = a.date.localeCompare(b.date);
+        if (dateDiff !== 0) return dateDiff;
+        return (a.time || "99:99").localeCompare(b.time || "99:99");
+      });
     const title =
       scope === "daily"
         ? `Daybook — ${formatLongDate(selectedDate)}`
@@ -55,7 +62,7 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
     a.href = url;
     a.download = `daybook-${scope}-${selectedDate}.txt`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const todayStr = toLocalDateString();

@@ -9,7 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "10mb" }));
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -308,6 +308,51 @@ Rules:
   }
 });
 
+app.post("/api/transcribe-audio", async (req, res) => {
+  try {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: "Audio transcription requires GEMINI_API_KEY in Settings > Secrets.",
+      });
+      return;
+    }
+
+    const body = req.body as {
+      audioBase64?: string;
+      mimeType?: string;
+    };
+
+    const data = (body.audioBase64 || "").trim();
+    if (!data) {
+      res.status(400).json({ error: "No recorded audio was provided." });
+      return;
+    }
+
+    const rawMime = (body.mimeType || "audio/webm").split(";")[0].trim() || "audio/webm";
+
+    const response = await ai.models.generateContent({
+      model: "gemini-3.5-transcribe",
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: rawMime,
+              data,
+            },
+          },
+          { text: "Transcribe this spoken task cleanly into plain text without extra commentary." },
+        ],
+      },
+    });
+
+    res.json({ text: (response.text || "").trim() });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to transcribe recorded audio.";
+    res.status(500).json({ error: message });
+  }
+});
+
 async function startServer() {
   const httpServer = http.createServer(app);
 
@@ -324,7 +369,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, "dist");
     app.use(express.static(distDir));
-    app.get("/{*path}", (_req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distDir, "index.html"));
     });
   }

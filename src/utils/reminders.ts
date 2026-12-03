@@ -3,7 +3,9 @@ import { formatHumanDate, formatTimeDisplay, PRIORITY_META } from "./storage";
 
 export function playReminderChime(): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const notes = [523.25, 659.25, 783.99]; // C5 E5 G5 gentle chime
@@ -39,6 +41,15 @@ export function speakText(text: string): void {
   }
 }
 
+export async function registerNotificationServiceWorker(): Promise<void> {
+  if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+  try {
+    await navigator.serviceWorker.register("/sw.js");
+  } catch {
+    // ignore service worker registration errors in restricted contexts
+  }
+}
+
 export async function requestBrowserNotificationPermission(): Promise<NotificationPermission | "unsupported"> {
   if (!("Notification" in window)) return "unsupported";
   if (Notification.permission === "granted") return "granted";
@@ -49,16 +60,64 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
   }
 }
 
-export function showBrowserNotification(title: string, body: string): boolean {
+export async function showBrowserNotification(
+  title: string,
+  body: string,
+  tag?: string
+): Promise<boolean> {
   if (!("Notification" in window) || Notification.permission !== "granted") {
     return false;
   }
   try {
-    new Notification(title, { body });
+    if ("serviceWorker" in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (registration) {
+        await registration.showNotification(title, {
+          body,
+          tag,
+        });
+        return true;
+      }
+    }
+  } catch {
+    // fallback to standard Notification constructor below
+  }
+
+  try {
+    new Notification(title, { body, tag });
     return true;
   } catch {
     return false;
   }
+}
+
+export function computeReminderTriggerMs(task: TaskItem): number | null {
+  if (!task.date || !task.time) return null;
+  const [y, m, d] = task.date.split("-").map(Number);
+  const [hh, mm] = task.time.split(":").map(Number);
+  if (
+    !Number.isFinite(y) ||
+    !Number.isFinite(m) ||
+    !Number.isFinite(d) ||
+    !Number.isFinite(hh) ||
+    !Number.isFinite(mm)
+  ) {
+    return null;
+  }
+  const scheduledMs = new Date(y, m - 1, d, hh, mm, 0, 0).getTime();
+  return scheduledMs - (task.reminderOffsetMinutes || 0) * 60_000;
+}
+
+export function formatReminderTriggerLabel(task: TaskItem, use24Hour: boolean): string {
+  const triggerMs = computeReminderTriggerMs(task);
+  if (triggerMs === null) return "Scheduled when time is set";
+  const dt = new Date(triggerMs);
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  const dateStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(
+    dt.getDate()
+  ).padStart(2, "0")}`;
+  return `${formatHumanDate(dateStr)} at ${formatTimeDisplay(`${hh}:${mm}`, use24Hour)}`;
 }
 
 export function buildMailtoHref(task: TaskItem, prefs: UserPreferences): string {
@@ -104,7 +163,7 @@ export function buildPrintableTextDownload(tasks: TaskItem[], title: string, use
       const box = task.completed ? "[x]" : "[ ]";
       const prio = PRIORITY_META[task.priority].label.toUpperCase();
       const time = formatTimeDisplay(task.time, use24Hour);
-      lines.push(`${box} ${task.title}  (${prio} · ${time})`);
+      lines.push(`${task.date} ${box} ${task.title}  (${prio} · ${time})`);
     });
   }
   return lines.join("\n");
