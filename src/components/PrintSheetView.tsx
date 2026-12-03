@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from "react";
 import { Download, Printer } from "lucide-react";
-import { TaskItem, UserPreferences, WeatherData } from "../types";
+import { DayNote, TaskItem, UserPreferences } from "../types";
 import {
   addDays,
+  DAY_OUTLOOK_LABELS,
   formatLongDate,
-  formatTemp,
   formatTimeDisplay,
   PRIORITY_META,
   toLocalDateString,
@@ -14,14 +14,14 @@ import { buildPrintableTextDownload } from "../utils/reminders";
 interface PrintSheetViewProps {
   selectedDate: string;
   tasks: TaskItem[];
-  weather: WeatherData | null;
+  dayNotes: Record<string, DayNote>;
   prefs: UserPreferences;
 }
 
 export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
   selectedDate,
   tasks,
-  weather,
+  dayNotes,
   prefs,
 }) => {
   const [scope, setScope] = useState<"daily" | "weekly">("daily");
@@ -31,12 +31,6 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
     if (scope === "daily") return [selectedDate];
     return Array.from({ length: 7 }, (_, i) => addDays(selectedDate, i));
   }, [scope, selectedDate]);
-
-  const weatherByDate = useMemo(() => {
-    const map = new Map<string, WeatherData["days"][number]>();
-    weather?.days.forEach((d) => map.set(d.date, d));
-    return map;
-  }, [weather]);
 
   const handlePrint = () => {
     window.print();
@@ -70,9 +64,9 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Print Controls Toolbar (Hidden on Print) */}
-      <section className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 md:p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-lg border border-slate-200 dark:border-slate-800">
+      <section className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 md:p-5 flex flex-wrap items-center justify-between gap-3 sm:gap-4 overflow-hidden">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-lg border border-slate-200 dark:border-slate-800">
             <button
               type="button"
               onClick={() => setScope("daily")}
@@ -111,11 +105,11 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <button
             type="button"
             onClick={handleDownloadTxt}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[42px] whitespace-nowrap"
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[42px] whitespace-nowrap"
           >
             <Download className="w-4 h-4" aria-hidden="true" />
             <span>Save Text (.txt)</span>
@@ -124,7 +118,7 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
           <button
             type="button"
             onClick={handlePrint}
-            className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800 min-h-[42px] whitespace-nowrap"
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800 min-h-[42px] whitespace-nowrap"
           >
             <Printer className="w-4 h-4" aria-hidden="true" />
             <span>Print Paper Sheet</span>
@@ -135,7 +129,7 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
       {/* Authentic High-Contrast Paper Sheet */}
       <article
         aria-label="Printable Daily Sheet"
-        className={`print-only-sheet bg-white text-slate-950 border border-slate-300 rounded-xl p-6 md:p-10 mx-auto max-w-4xl ${
+        className={`print-only-sheet bg-white text-slate-950 border border-slate-300 rounded-xl p-4 sm:p-6 md:p-10 mx-auto max-w-4xl overflow-hidden ${
           largePrint ? "text-lg" : "text-sm"
         }`}
       >
@@ -167,7 +161,8 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
                 if (pDiff !== 0) return pDiff;
                 return (a.time || "99:99").localeCompare(b.time || "99:99");
               });
-            const dayWeather = weatherByDate.get(dateStr);
+            const dayNote = dayNotes[dateStr];
+            const trimmedNote = dayNote?.note?.trim();
 
             return (
               <section key={dateStr} className="space-y-3">
@@ -175,13 +170,18 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
                   <h3 className={`font-bold text-slate-950 ${largePrint ? "text-xl" : "text-base"}`}>
                     {formatLongDate(dateStr)}
                   </h3>
-                  {dayWeather && (
-                    <span className="text-xs font-mono text-slate-700 tabular-nums">
-                      Weather: {dayWeather.label}, {formatTemp(dayWeather.tempMaxC, prefs.tempUnit)} /{" "}
-                      {formatTemp(dayWeather.tempMinC, prefs.tempUnit)}
+                  {dayNote?.outlook && (
+                    <span className="text-xs font-mono text-slate-700">
+                      Outlook: {DAY_OUTLOOK_LABELS[dayNote.outlook]}
                     </span>
                   )}
                 </div>
+
+                {trimmedNote && (
+                  <p className="text-xs text-slate-700 border-b border-slate-200 pb-2">
+                    Note: {trimmedNote}
+                  </p>
+                )}
 
                 {dayTasks.length === 0 ? (
                   <p className="text-slate-500 italic py-2">
@@ -194,7 +194,7 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
                       return (
                         <li
                           key={task.id}
-                          className="flex items-start gap-3 py-1.5 border-b border-slate-200"
+                          className="flex flex-wrap sm:flex-nowrap items-start gap-3 py-1.5 border-b border-slate-200"
                         >
                           <span
                             className={`inline-block border-2 border-slate-900 rounded-sm shrink-0 mt-0.5 text-center font-mono font-bold ${
@@ -203,15 +203,22 @@ export const PrintSheetView: React.FC<PrintSheetViewProps> = ({
                           >
                             {task.completed ? "✓" : ""}
                           </span>
-                          <div className="flex-1 min-w-0">
-                            <span className="font-mono font-semibold mr-2">
-                              {meta.printSymbol}
-                            </span>
-                            <span className={task.completed ? "line-through text-slate-500" : "font-medium"}>
-                              {task.title}
-                            </span>
+                          <div className="flex-1 min-w-0 break-words">
+                            <div>
+                              <span className="font-mono font-semibold mr-2">
+                                {meta.printSymbol}
+                              </span>
+                              <span className={task.completed ? "line-through text-slate-500" : "font-medium"}>
+                                {task.title}
+                              </span>
+                            </div>
+                            {task.notes && (
+                              <p className="text-xs text-slate-600 mt-0.5 break-words">
+                                {task.notes}
+                              </p>
+                            )}
                           </div>
-                          <div className="font-mono text-xs text-slate-700 tabular-nums shrink-0">
+                          <div className="font-mono text-xs text-slate-700 tabular-nums shrink-0 pl-8 sm:pl-0">
                             {formatTimeDisplay(task.time, prefs.use24HourClock)} · {meta.label}
                           </div>
                         </li>

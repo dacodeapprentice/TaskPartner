@@ -1,7 +1,8 @@
-import { PriorityLevel, ReminderChannel, TaskItem, UserPreferences } from "../types";
+import { DayNote, DayOutlook, PriorityLevel, ReminderChannel, TaskItem, UserPreferences } from "../types";
 
 const TASKS_KEY = "daybook_tasks_v1";
 const PREFS_KEY = "daybook_prefs_v1";
+const DAY_NOTES_KEY = "daybook_day_notes_v1";
 
 export function toLocalDateString(date: Date = new Date()): string {
   const y = date.getFullYear();
@@ -59,6 +60,14 @@ export function formatTemp(tempC: number, unit: "F" | "C"): string {
   if (unit === "C") return `${Math.round(tempC)}°C`;
   return `${Math.round((tempC * 9) / 5 + 32)}°F`;
 }
+
+export const DAY_OUTLOOK_LABELS: Record<DayOutlook, string> = {
+  clear: "Sunny",
+  "partly-cloudy": "Mild",
+  cloudy: "Cloudy",
+  rain: "Rainy",
+  snow: "Cold / Snow",
+};
 
 export const PRIORITY_META: Record<
   PriorityLevel,
@@ -119,8 +128,9 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   darkMode: false,
   use24HourClock: false,
   tempUnit: "F",
+  weatherCountry: "US",
+  weatherCity: "New York",
   voiceReadback: true,
-  locationCity: "San Francisco",
   emailAddress: "",
   phoneNumber: "",
   defaultReminderChannel: "browser",
@@ -146,7 +156,7 @@ export function createStarterTasks(): TaskItem[] {
     },
     {
       id: "starter-2",
-      title: "Review afternoon calendar and check tomorrow's forecast",
+      title: "Review afternoon calendar and tomorrow's plan",
       date: today,
       time: "10:00",
       priority: "important",
@@ -217,6 +227,25 @@ export function loadPreferences(): UserPreferences {
 export function savePreferences(prefs: UserPreferences): void {
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadDayNotes(): Record<string, DayNote> {
+  try {
+    const raw = localStorage.getItem(DAY_NOTES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveDayNotes(notes: Record<string, DayNote>): void {
+  try {
+    localStorage.setItem(DAY_NOTES_KEY, JSON.stringify(notes));
   } catch {
     // ignore quota errors
   }

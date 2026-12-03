@@ -1,14 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import {
+  DayNote,
+  DeviceWeatherData,
   NavTab,
   PriorityLevel,
   TaskItem,
   UserPreferences,
-  WeatherData,
 } from "./types";
 import {
   formatTimeDisplay,
+  loadDayNotes,
   loadPreferences,
   loadTasks,
   PRIORITY_META,
@@ -25,26 +27,26 @@ import {
   showBrowserNotification,
   speakText,
 } from "./utils/reminders";
-import { WatchWeatherBar } from "./components/WatchWeatherBar";
-import { VoiceTaskBar } from "./components/VoiceTaskBar";
-import { TodayView } from "./components/TodayView";
+import { WatchDayBar } from "./components/WatchDayBar";
+import { TaskInputBar } from "./components/TaskInputBar";
 import { CalendarView } from "./components/CalendarView";
 import { PrintSheetView } from "./components/PrintSheetView";
-import { RemindersView } from "./components/RemindersView";
+import { getCitiesForCountry } from "./utils/locations";
 
 export default function App() {
   const [tasks, setTasks] = useState<TaskItem[]>(() => loadTasks());
   const [prefs, setPrefs] = useState<UserPreferences>(() => loadPreferences());
-  const [activeTab, setActiveTab] = useState<NavTab>("today");
+  const [dayNotes] = useState<Record<string, DayNote>>(() => loadDayNotes());
+  const [activeTab, setActiveTab] = useState<NavTab>("calendar");
   const [selectedDate, setSelectedDate] = useState<string>(() => toLocalDateString());
-
-  const [weather, setWeather] = useState<WeatherData | null>(null);
-  const [weatherLoading, setWeatherLoading] = useState(false);
-  const [weatherError, setWeatherError] = useState<string | null>(null);
 
   const [feedback, setFeedback] = useState<{ message: string; tone: "info" | "error" } | null>(null);
   const [dueAlertTask, setDueAlertTask] = useState<TaskItem | null>(null);
-  const [voiceSignal, setVoiceSignal] = useState(0);
+
+  const [weather, setWeather] = useState<DeviceWeatherData | null>(null);
+  const [weatherLoading, setWeatherLoading] = useState(false);
+  const [weatherError, setWeatherError] = useState<string | null>(null);
+  const weatherReqSeqRef = useRef(0);
 
   const taskInputRef = useRef<HTMLInputElement | null>(null);
   const tasksRef = useRef<TaskItem[]>(tasks);
@@ -53,6 +55,42 @@ export default function App() {
   useEffect(() => {
     void registerNotificationServiceWorker();
   }, []);
+
+  const weatherCountry = prefs.weatherCountry || "US";
+  const activeWeatherCity = useMemo(() => {
+    const cities = getCitiesForCountry(weatherCountry);
+    const savedCity = prefs.weatherCity || "New York";
+    return cities.includes(savedCity) ? savedCity : cities[0];
+  }, [weatherCountry, prefs.weatherCity]);
+
+  const fetchWeather = useCallback(async (country: string, city: string) => {
+    const seq = ++weatherReqSeqRef.current;
+    setWeatherLoading(true);
+    setWeatherError(null);
+    try {
+      const params = new URLSearchParams({ country, city });
+      const resp = await fetch(`/api/weather?${params.toString()}`);
+      const json = await resp.json().catch(() => ({}));
+      if (seq !== weatherReqSeqRef.current) return;
+      if (!resp.ok) {
+        setWeatherError(json.error || "Could not load weather for this city.");
+        return;
+      }
+      setWeather(json as DeviceWeatherData);
+    } catch {
+      if (seq === weatherReqSeqRef.current) {
+        setWeatherError("Weather service could not be reached.");
+      }
+    } finally {
+      if (seq === weatherReqSeqRef.current) {
+        setWeatherLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchWeather(weatherCountry, activeWeatherCity);
+  }, [weatherCountry, activeWeatherCity, fetchWeather]);
 
   // Sync dark mode on <html>
   useEffect(() => {
@@ -88,54 +126,6 @@ export default function App() {
     setPrefs((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const fetchWeather = useCallback(
-    async (opts?: { city?: string; lat?: number; lon?: number }) => {
-      setWeatherLoading(true);
-      setWeatherError(null);
-      try {
-        const params = new URLSearchParams();
-        if (opts?.city) {
-          params.set("city", opts.city);
-        } else if (typeof opts?.lat === "number" && typeof opts?.lon === "number") {
-          params.set("lat", String(opts.lat));
-          params.set("lon", String(opts.lon));
-        } else if (typeof prefs.locationLat === "number" && typeof prefs.locationLon === "number") {
-          params.set("lat", String(prefs.locationLat));
-          params.set("lon", String(prefs.locationLon));
-          if (prefs.locationCity) params.set("label", prefs.locationCity);
-        } else if (prefs.locationCity) {
-          params.set("city", prefs.locationCity);
-        }
-
-        const resp = await fetch(`/api/weather?${params.toString()}`);
-        const json = await resp.json();
-        if (!resp.ok) {
-          setWeatherError(json.error || "Unable to load weather.");
-          return;
-        }
-        const data = json as WeatherData;
-        setWeather(data);
-        if (opts?.city) {
-          updatePrefs({
-            locationCity: data.location,
-            locationLat: data.latitude,
-            locationLon: data.longitude,
-          });
-        }
-      } catch {
-        setWeatherError("Weather connection unavailable.");
-      } finally {
-        setWeatherLoading(false);
-      }
-    },
-    [prefs.locationCity, prefs.locationLat, prefs.locationLon, updatePrefs]
-  );
-
-  useEffect(() => {
-    void fetchWeather();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // Task operations
   const handleAddTask = useCallback((draft: Omit<TaskItem, "id" | "createdAt">) => {
     const newTask: TaskItem = {
@@ -164,19 +154,6 @@ export default function App() {
       prev.map((t) => (t.id === id ? { ...t, priority } : t))
     );
   }, []);
-
-  const handleCompleteTaskByQuery = useCallback(
-    (query: string): boolean => {
-      const needle = query.toLowerCase().trim();
-      const match = tasks.find(
-        (t) => !t.completed && t.title.toLowerCase().includes(needle)
-      );
-      if (!match) return false;
-      handleToggleTask(match.id);
-      return true;
-    },
-    [tasks, handleToggleTask]
-  );
 
   const triggerTaskAlert = useCallback((task: TaskItem) => {
     playReminderChime();
@@ -293,12 +270,11 @@ export default function App() {
       }
       if (e.key === "n" || e.key === "N") {
         e.preventDefault();
-        setActiveTab("today");
-        window.setTimeout(() => taskInputRef.current?.focus(), 40);
-      } else if (e.key === "v" || e.key === "V") {
-        e.preventDefault();
-        setActiveTab("today");
-        setVoiceSignal((s) => s + 1);
+        setActiveTab("calendar");
+        window.setTimeout(() => {
+          taskInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+          taskInputRef.current?.focus();
+        }, 40);
       } else if (e.key === "p" || e.key === "P") {
         e.preventDefault();
         setActiveTab("print");
@@ -309,28 +285,27 @@ export default function App() {
   }, []);
 
   const navItems: Array<{ id: NavTab; label: string }> = [
-    { id: "today", label: "Today" },
     { id: "calendar", label: "Calendar" },
     { id: "print", label: "Print Sheet" },
-    { id: "reminders", label: "Reminders" },
   ];
 
-  const handlePrimaryNewTask = () => {
-    setActiveTab("today");
+  const focusTaskInput = () => {
+    setActiveTab("calendar");
     window.setTimeout(() => {
+      taskInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
       taskInputRef.current?.focus();
     }, 50);
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Strict 3-Zone Top Bar Contract (Hidden when printing) */}
       <header className="no-print bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-6xl mx-auto px-4 md:px-8 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-[1200px] mx-auto px-4 md:px-8 h-16 flex items-center justify-between gap-4 md:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab("today")}
+            onClick={() => setActiveTab("calendar")}
             className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
           >
             Daybook
@@ -364,7 +339,7 @@ export default function App() {
           <div className="shrink-0">
             <button
               type="button"
-              onClick={handlePrimaryNewTask}
+              onClick={focusTaskInput}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
             >
               + New Task
@@ -398,22 +373,22 @@ export default function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="max-w-6xl mx-auto px-4 md:px-8 py-6 md:py-8 space-y-6">
+      <main className="max-w-[1200px] mx-auto px-4 md:px-8 py-5 sm:py-6 space-y-5">
         {/* Live Due Reminder Banner */}
         {dueAlertTask && (
           <div
             role="alert"
             className="no-print bg-blue-50 dark:bg-blue-950/60 border border-blue-300 dark:border-blue-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3"
           >
-            <div>
+            <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-blue-800 dark:text-blue-300">
                 Reminder Alert
               </p>
-              <p className="text-sm font-medium text-slate-900 dark:text-slate-50 mt-0.5">
+              <p className="text-sm font-medium text-slate-900 dark:text-slate-50 mt-0.5 break-words">
                 {dueAlertTask.title}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <a
                 href={buildMailtoHref(dueAlertTask, prefs)}
                 className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap"
@@ -460,49 +435,47 @@ export default function App() {
           </div>
         )}
 
-        {/* Watch & Weather Strip (Always visible in Today & Calendar for planning ahead) */}
-        {(activeTab === "today" || activeTab === "calendar") && (
-          <div className="no-print">
-            <WatchWeatherBar
-              selectedDate={selectedDate}
-              onSelectDate={setSelectedDate}
-              weather={weather}
-              weatherLoading={weatherLoading}
-              weatherError={weatherError}
-              onRefreshWeather={(city) => void fetchWeather(city ? { city } : undefined)}
-              use24Hour={prefs.use24HourClock}
-              onToggle24Hour={() => updatePrefs({ use24HourClock: !prefs.use24HourClock })}
-              tempUnit={prefs.tempUnit}
-              onToggleTempUnit={() =>
-                updatePrefs({ tempUnit: prefs.tempUnit === "F" ? "C" : "F" })
-              }
-              isLarge={prefs.comfortMode === "large"}
-            />
-          </div>
-        )}
+        {/* Unified Calendar & Daily Planner Tab */}
+        {activeTab === "calendar" && (
+          <div className="space-y-5">
+            <div className="no-print">
+              <WatchDayBar
+                use24Hour={prefs.use24HourClock}
+                onToggle24Hour={() => updatePrefs({ use24HourClock: !prefs.use24HourClock })}
+                tempUnit={prefs.tempUnit || "F"}
+                onToggleTempUnit={() =>
+                  updatePrefs({ tempUnit: (prefs.tempUnit || "F") === "F" ? "C" : "F" })
+                }
+                weatherCountry={weatherCountry}
+                weatherCity={activeWeatherCity}
+                onChangeWeatherLocation={(country, city) =>
+                  updatePrefs({ weatherCountry: country, weatherCity: city })
+                }
+                weather={weather}
+                weatherLoading={weatherLoading}
+                weatherError={weatherError}
+                onRefreshWeather={() => void fetchWeather(weatherCountry, activeWeatherCity)}
+                isLarge={prefs.comfortMode === "large"}
+              />
+            </div>
 
-        {/* Today View */}
-        {activeTab === "today" && (
-          <div className="space-y-6">
-            <VoiceTaskBar
+            <TaskInputBar
               selectedDate={selectedDate}
-              tasks={tasks}
               prefs={prefs}
               inputRef={taskInputRef}
-              triggerVoiceSignal={voiceSignal}
-              onVoiceSignalHandled={() => setVoiceSignal(0)}
               onAddTask={handleAddTask}
-              onCompleteTaskByQuery={handleCompleteTaskByQuery}
-              onNavigate={setActiveTab}
-              onSelectDate={setSelectedDate}
               onFeedback={showToast}
             />
 
-            <TodayView
+            <CalendarView
               selectedDate={selectedDate}
               onSelectDate={setSelectedDate}
               tasks={tasks}
+              dayNotes={dayNotes}
               prefs={prefs}
+              weather={weather}
+              weatherLoading={weatherLoading}
+              weatherCity={activeWeatherCity}
               onToggleTask={handleToggleTask}
               onDeleteTask={handleDeleteTask}
               onUpdatePriority={handleUpdatePriority}
@@ -512,45 +485,19 @@ export default function App() {
           </div>
         )}
 
-        {/* Calendar View */}
-        {activeTab === "calendar" && (
-          <CalendarView
-            selectedDate={selectedDate}
-            onSelectDate={setSelectedDate}
-            tasks={tasks}
-            weather={weather}
-            prefs={prefs}
-            onToggleTask={handleToggleTask}
-            onPlanSelectedDay={() => {
-              setActiveTab("today");
-              window.setTimeout(() => taskInputRef.current?.focus(), 60);
-            }}
-          />
-        )}
-
         {/* Print Sheet View */}
         {activeTab === "print" && (
           <PrintSheetView
             selectedDate={selectedDate}
             tasks={tasks}
-            weather={weather}
+            dayNotes={dayNotes}
             prefs={prefs}
-          />
-        )}
-
-        {/* Reminders & Accessibility View */}
-        {activeTab === "reminders" && (
-          <RemindersView
-            prefs={prefs}
-            tasks={tasks}
-            onUpdatePrefs={updatePrefs}
-            onFeedback={showToast}
           />
         )}
       </main>
 
       {/* Quiet Human Footer */}
-      <footer className="no-print max-w-6xl mx-auto px-4 md:px-8 py-6 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+      <footer className="no-print max-w-[1200px] mx-auto px-4 md:px-8 py-6 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
         <span>Daybook · Built for effortless daily planning across generations</span>
         <div className="flex items-center gap-4">
           <button

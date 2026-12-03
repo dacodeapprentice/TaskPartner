@@ -4,7 +4,14 @@ export type ReminderChannel = "none" | "browser" | "email" | "sms" | "both";
 
 export type ComfortMode = "balanced" | "large" | "compact";
 
-export type NavTab = "today" | "calendar" | "print" | "reminders";
+export type NavTab = "calendar" | "print";
+
+export type DayOutlook = "clear" | "partly-cloudy" | "cloudy" | "rain" | "snow";
+
+export interface DayNote {
+  outlook?: DayOutlook;
+  note: string;
+}
 
 export interface TaskItem {
   id: string;
@@ -20,31 +27,27 @@ export interface TaskItem {
   createdAt: string;
 }
 
-export interface WeatherDay {
+export type WeatherCondition = "clear" | "partly-cloudy" | "cloudy" | "rain" | "snow" | "storm";
+
+export interface WeatherForecastDay {
   date: string;
+  condition: WeatherCondition;
+  label: string;
   tempMaxC: number;
   tempMinC: number;
-  precipChance: number;
-  label: string;
-  condition: "clear" | "partly-cloudy" | "cloudy" | "rain" | "snow" | "storm";
-  advice: string;
 }
 
-export interface WeatherData {
+export interface DeviceWeatherData {
   location: string;
-  latitude: number;
-  longitude: number;
-  timezone: string;
+  source: string;
   current: {
     tempC: number;
-    feelsLikeC: number;
+    apparentC: number;
     windKmh: number;
+    condition: WeatherCondition;
     label: string;
-    condition: "clear" | "partly-cloudy" | "cloudy" | "rain" | "snow" | "storm";
-    advice: string;
   };
-  days: WeatherDay[];
-  updatedAt: string;
+  days: WeatherForecastDay[];
 }
 
 export interface UserPreferences {
@@ -52,28 +55,13 @@ export interface UserPreferences {
   comfortMode: ComfortMode;
   darkMode: boolean;
   use24HourClock: boolean;
-  tempUnit: "F" | "C";
+  tempUnit?: "F" | "C";
+  weatherCountry?: string;
+  weatherCity?: string;
   voiceReadback: boolean;
-  locationCity: string;
-  locationLat?: number;
-  locationLon?: number;
   emailAddress: string;
   phoneNumber: string;
   defaultReminderChannel: ReminderChannel;
   defaultReminderOffsetMinutes: number;
   onboardingCompleted: boolean;
-}
-
-export interface ParsedVoiceResult {
-  action: "add_task" | "complete_task" | "navigate" | "select_date";
-  taskTitle?: string;
-  taskDate?: string;
-  taskTime?: string;
-  priority?: PriorityLevel;
-  reminderChannel?: ReminderChannel;
-  reminderOffsetMinutes?: number;
-  targetTaskQuery?: string;
-  navigationTarget?: NavTab;
-  targetDate?: string;
-  spokenReply: string;
 }

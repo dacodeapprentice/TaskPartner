@@ -1,6 +1,6 @@
 {
   "name": "Daybook",
-  "description": "Ultra-minimalist cross-generational daily task maker with voice commands, live watch, weather planning, color-coded priorities, reminders, and printable sheets.",
-  "requestFramePermissions": ["microphone", "geolocation"],
+  "description": "Ultra-minimalist cross-generational daily task maker with live device clock, country and city weather, calendar, color-coded priorities, scheduled reminders, and printable sheets.",
+  "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
